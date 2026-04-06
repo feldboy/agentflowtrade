@@ -29,7 +29,10 @@ async def test_analyze_endpoint():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         response = await ac.post("/api/trading/analyze", json={"asset": "AAPL"})
     assert response.status_code == 200
-    assert "Analysis started" in response.json()["status"]
+    body = response.json()
+    assert body["status"] == "started"
+    assert body["asset"] == "AAPL"
+    assert "session_id" in body
 
 @pytest.mark.asyncio
 async def test_get_portfolio():
