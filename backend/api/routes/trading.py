@@ -1,6 +1,9 @@
+import os
 import uuid
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+
+MOCK_DB = os.getenv("MOCK_DB", "").lower() in ("1", "true", "yes")
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -33,15 +36,35 @@ async def _run_analysis_task(session_id: str, asset: str, date: str | None):
 
     try:
         decision = await run_pipeline(asset, date, on_event)
-    except Exception:
-        # Error already broadcast inside run_pipeline; nothing more to do here.
+    except Exception as exc:
+        import traceback
+        print(f"[analysis_task] pipeline failed: {exc!r}", flush=True)
+        traceback.print_exc()
+        return
+
+    action = _parse_action(decision)
+
+    if MOCK_DB:
+        # Skip persistence in mock mode; just broadcast the outcome.
+        if action in ("BUY", "SELL"):
+            await manager.broadcast_message({
+                "event": "trade_executed",
+                "session_id": session_id,
+                "asset": asset,
+                "action": action,
+                "mock": True,
+            })
+        else:
+            await manager.broadcast_message({
+                "event": "trade_skipped",
+                "session_id": session_id,
+                "reason": "decision was HOLD",
+            })
         return
 
     # Persist the trade to the database. Use a fresh session because the original
     # request session is already closed by the time the background task runs.
     async with async_session_factory() as session:
-        action = _parse_action(decision)
-
         if action in ("BUY", "SELL"):
             try:
                 paper = PaperExecutionService()

@@ -6,11 +6,52 @@ The pipeline is synchronous, so we run it in a thread pool executor and emit
 events from the resulting state dict after completion.
 """
 import asyncio
+import shutil
+import subprocess
 import time
 from typing import Awaitable, Callable, Optional
 
+import httpx
+
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.graph.trading_graph import TradingAgentsGraph
+
+OLLAMA_HEALTH_URL = "http://localhost:11434/api/tags"
+
+
+def ensure_ollama_running(timeout: float = 15.0) -> bool:
+    """Check if Ollama is reachable; if not, spawn `ollama serve` in background.
+
+    Returns True if Ollama is up (already or after start), False otherwise.
+    Safe to call repeatedly — no-op when the server is already healthy.
+    """
+    try:
+        httpx.get(OLLAMA_HEALTH_URL, timeout=2.0).raise_for_status()
+        return True
+    except (httpx.HTTPError, httpx.RequestError):
+        pass
+
+    if shutil.which("ollama") is None:
+        return False
+
+    try:
+        subprocess.Popen(
+            ["ollama", "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return False
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            httpx.get(OLLAMA_HEALTH_URL, timeout=1.0).raise_for_status()
+            return True
+        except (httpx.HTTPError, httpx.RequestError):
+            time.sleep(0.5)
+    return False
 
 
 EventCallback = Callable[[dict], Awaitable[None]]
@@ -24,11 +65,17 @@ ANALYST_REPORT_KEYS = [
 
 
 def get_agent_config() -> dict:
-    """Build TradingAgents config configured for Gemini 3.1 Flash."""
+    """Build TradingAgents config for Google Gemini.
+
+    Uses gemini-3-flash-preview for both deep and quick calls. The API key is
+    read from GOOGLE_API_KEY by langchain-google-genai at invocation time, so
+    it must be set in the environment before starting the server.
+    """
     config = DEFAULT_CONFIG.copy()
     config["llm_provider"] = "google"
-    config["deep_think_llm"] = "gemini-3.1-flash"
-    config["quick_think_llm"] = "gemini-3.1-flash"
+    config["backend_url"] = None
+    config["deep_think_llm"] = "gemini-3-flash-preview"
+    config["quick_think_llm"] = "gemini-3-flash-preview"
     config["max_debate_rounds"] = 2
     config["max_risk_discuss_rounds"] = 1
     return config
@@ -55,6 +102,13 @@ async def run_pipeline(
     config = get_agent_config()
     analysis_date = date or date_cls.today().isoformat()
 
+    if not ensure_ollama_running():
+        await on_event({
+            "event": "error",
+            "message": "Ollama is not running and could not be started. Run `ollama serve` manually.",
+        })
+        raise RuntimeError("Ollama unavailable")
+
     await on_event({
         "event": "pipeline_started",
         "ticker": ticker,
@@ -65,7 +119,13 @@ async def run_pipeline(
     loop = asyncio.get_event_loop()
 
     try:
-        graph = TradingAgentsGraph(debug=False, config=config)
+        # Slim analyst set + reduced rounds keeps the pipeline under ~2 minutes.
+        # Full 4-analyst pipeline can run 5-10 minutes on Gemini 3 flash.
+        graph = TradingAgentsGraph(
+            debug=False,
+            config=config,
+            selected_analysts=["market", "news"],
+        )
         state, decision = await loop.run_in_executor(
             None,
             lambda: graph.propagate(ticker, analysis_date),

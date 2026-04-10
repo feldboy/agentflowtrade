@@ -6,8 +6,8 @@ from backend.agent_bridge import get_agent_config, run_pipeline
 def test_get_agent_config_uses_gemini():
     config = get_agent_config()
     assert config["llm_provider"] == "google"
-    assert "gemini" in config["deep_think_llm"].lower()
-    assert "gemini" in config["quick_think_llm"].lower()
+    assert config["deep_think_llm"] == "gemini-3-flash-preview"
+    assert config["quick_think_llm"] == "gemini-3-flash-preview"
 
 
 def test_get_agent_config_sets_debate_rounds():
